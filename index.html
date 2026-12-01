@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Caderno de Ferro</title>
+<!-- C05-AUD-03: candidato de correção de integridade, ainda não publicado. -->
 <meta name="theme-color" content="#17767E">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
@@ -2389,11 +2390,31 @@
     }
     return [];
   }
+  /* localStorage.setItem é atômico para UMA chave, mas pode falhar por quota,
+     privacidade ou bloqueio do navegador. Não mascarar essas falhas: o encerramento
+     de uma sessão e o importador devem conferir a persistência antes do sucesso. */
+  function gravarExecucoesLocalVerificado(lista){
+    const json = JSON.stringify(lista);
+    localStorage.setItem("cdf:execucoes", json);
+    if(localStorage.getItem("cdf:execucoes") !== json)
+      throw new Error("O navegador não confirmou a gravação do histórico.");
+  }
+  /* Coordenar as leituras e escritas do histórico entre abas da MESMA origem.
+     A verificação simples de setItem não impede duas abas de lerem a mesma
+     versão e a última sobrescrever a primeira. Em navegadores com Web Locks,
+     toda a operação de leitura, confronto e gravação fica sob trava exclusiva.
+     Sem Web Locks, manter a operação local preexistente para não impedir o uso
+     em navegadores antigos; não prometer segurança multiabas nesse caso. */
+  async function comTravaHistorico(operacao){
+    if(typeof navigator !== "undefined" && navigator.locks && typeof navigator.locks.request === "function")
+      return navigator.locks.request("cdf:historico", { mode:"exclusive" }, operacao);
+    return operacao();
+  }
   function gravarLocal(id, doc){
     const v = lerLocais().filter(function(x){ return x.id !== id; });
     v.push(Object.assign({ id: id }, doc));
     v.sort(function(a, b){ return String(a.data).localeCompare(String(b.data)); });
-    lsSet("cdf:execucoes", v);
+    gravarExecucoesLocalVerificado(v);
   }
   /* CORREÇÃO DE UNIDADE NA LEITURA. Registro anotado antes de uma mudança de
      convenção (placas contra "de resistência", kg de cada lado contra as duas
@@ -2431,7 +2452,7 @@
   }
   async function salvarExecucao(id, doc){
     if(modo === "claude" && db){ await db.doc("execucoes/"+id).set(doc); }
-    gravarLocal(id, doc);
+    await comTravaHistorico(function(){ gravarLocal(id, doc); });
   }
 
   async function gravarNoCaderno(){
@@ -2526,7 +2547,9 @@
       $("status").textContent = (modo === "claude" ? "Caderno conectado ao claude.ai · " : "Dados neste aparelho · faça backup em Ajustes · ")
         + Object.keys(h).length+" exercícios com histórico · "
         + (nf ? nf+" sessão"+(nf>1?"ões":"")+" registrada"+(nf>1?"s":"")+" nesta semana." : "nenhuma sessão registrada nesta semana.")
-        + (programaDefasado() ? " O arquivo traz programa mais novo: Ajustes > Programa." : "");
+        + (programaDefasado() ? " O arquivo traz programa mais novo: Ajustes > Programa." : "")
+        + ((typeof navigator !== "undefined" && navigator.locks && typeof navigator.locks.request === "function")
+          ? "" : " Atenção: sem proteção multiabas neste navegador; use apenas uma janela do Caderno.");
     }catch(e){
       $("status").textContent = "Caderno indisponível agora. O registro fica salvo neste aparelho.";
     }
@@ -3011,7 +3034,7 @@
     }
 
     c.appendChild(el("h3",null,"Importar"));
-    c.appendChild(el("p","note","Escolha o arquivo de backup (.md ou .json) ou cole o texto. O app confere a assinatura antes de importar. Execuções com a mesma data e ficha são substituídas pela versão do backup, salvo quando a do aparelho foi gravada depois; as demais são somadas."));
+    c.appendChild(el("p","note","Escolha o arquivo de backup (.md ou .json) ou cole o texto. A integridade FNV-1a é conferida no Markdown; JSON puro não tem assinatura. Antes de substituir uma execução existente, o app exige sua confirmação. A importação local deve terminar por inteiro ou não gravar nenhuma execução."));
     const fi = el("input"); fi.type = "file"; fi.accept = ".md,.json,.txt,text/markdown,application/json,text/plain"; fi.style.marginTop = "6px";
     c.appendChild(fi);
     const ta = el("textarea","paste"); ta.placeholder = "Ou cole aqui o backup copiado"; ta.style.marginTop = "8px";
@@ -3025,35 +3048,145 @@
     });
     const bi = el("div","btns");
     bi.appendChild(botao("Importar", "", async function(){
+      try{
+      await comTravaHistorico(async function(){
       const lido = extrairBackup(ta.value);
       if(lido.erro){ msg(c, lido.erro, "err"); return; }
       const bk = lido.bk;
       const lista = Array.isArray(bk) ? bk : (bk && bk.execucoes);
       if(!Array.isArray(lista)){ msg(c, "Não encontrei a lista de execuções no backup.", "err"); return; }
-      let n = 0, mant = 0, atuais = [];
-      try{ atuais = await listarExecucoes(); }catch(e){}
-      const porId = {}; atuais.forEach(function(x){ if(x && x.id) porId[x.id] = x; });
-      for(const ex of lista){
-        if(!ex || typeof ex.data !== "string" || !Array.isArray(ex.linhas)) continue;
-        const id = ex.id || (ex.data + "__" + (ex.sessao || "X"));
-        const loc = porId[id];
-        if(loc && loc.gravadoEm && (!ex.gravadoEm || String(ex.gravadoEm) < String(loc.gravadoEm))){ mant++; continue; }
-        const doc = Object.assign({}, ex); delete doc.id;
-        try{ await salvarExecucao(id, doc); n++; }catch(e){}
+      if(modo === "claude" && db){
+        msg(c, "Importação em lote bloqueada no modo nuvem: este armazenamento não oferece a transação local verificada. Use o Caderno portátil para restaurar com segurança.", "err");
+        return;
       }
-      let extra = "";
-      if(cb.checked && bk && bk.programa){
+      /* Validar TODO o backup antes da primeira escrita. Não descartar linhas
+         inválidas silenciosamente: uma restauração parcial parece íntegra. */
+      const falhas = [], idsBackup = Object.create(null), preparados = [];
+      lista.forEach(function(ex, i){
+        const pos = "execucoes[" + i + "]";
+        if(!ex || typeof ex !== "object" || Array.isArray(ex) ||
+           typeof ex.data !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(ex.data) ||
+           !isFinite(Date.parse(ex.data + "T00:00:00Z")) ||
+           typeof ex.sessao !== "string" || !ex.sessao.trim() ||
+           !Array.isArray(ex.linhas) || !ex.linhas.length){
+          falhas.push(pos + " sem data, ficha ou linhas válidas"); return;
+        }
+        const id = ex.id == null ? ex.data + "__" + ex.sessao : ex.id;
+        if(typeof id !== "string" || !id.trim() || idsBackup[id]){
+          falhas.push(pos + " com ID vazio, inválido ou repetido"); return;
+        }
+        idsBackup[id] = true;
+        ex.linhas.forEach(function(l, j){
+          const r = pos + ".linhas[" + j + "]";
+          if(!l || typeof l !== "object" || Array.isArray(l) ||
+             typeof l.exercicio !== "string" || !l.exercicio.trim() ||
+             typeof l.tipo !== "string" || !l.tipo.trim() ||
+             typeof l.ficha !== "string" || !l.ficha.trim() ||
+             typeof l.un !== "string" || !l.un.trim()){
+            falhas.push(r + " sem exercício, tipo, ficha ou unidade"); return;
+          }
+          if(["trabalho", "ativação", "aquecimento", "não executado"].indexOf(l.tipo) < 0)
+            falhas.push(r + " com tipo de série desconhecido");
+          if(l.carga != null && typeof l.carga !== "string" && typeof l.carga !== "number")
+            falhas.push(r + " com carga de formato inválido");
+          if(l.reps != null && l.reps !== ""){
+            const reps = Number(String(l.reps).replace(",", "."));
+            if(!isFinite(reps) || reps < 0 || reps > 1000) falhas.push(r + " com repetições inválidas");
+          }
+          if(l.rir != null && l.rir !== ""){
+            const rir = Number(String(l.rir).replace(",", "."));
+            if(!isFinite(rir) || rir < 0 || rir > 100) falhas.push(r + " com RIR inválido");
+          }
+        });
+        preparados.push(Object.assign({ id:id }, ex, { id:id }));
+      });
+      if(falhas.length){
+        msg(c, "Nenhuma execução importada. Corrija: " + falhas.slice(0, 4).join("; ") +
+          (falhas.length > 4 ? "; e mais " + (falhas.length-4) + " problema(s)." : "."), "err");
+        return;
+      }
+      if(cb.checked && (!bk || !bk.programa)){
+        msg(c, "Nenhuma execução importada: foi solicitada a restauração do programa, mas o backup não contém programa.", "err");
+        return;
+      }
+      if(cb.checked){
         const erros = validarPrograma(bk.programa);
-        if(erros.length) extra = " O programa do backup não passou na validação e ficou de fora.";
-        else {
-          let locEm = null, locProg = null; try{ locEm = localStorage.getItem("cdf:programaSalvoEm"); locProg = localStorage.getItem("cdf:programa"); }catch(e){}
-          if(locProg && locEm && (!bk.programaSalvoEm || String(bk.programaSalvoEm) < String(locEm))) extra = " Programa mantido: o do aparelho foi salvo depois.";
-          else { try{ localStorage.setItem("cdf:programa", JSON.stringify(bk.programa)); if(bk.programaSalvoEm) localStorage.setItem("cdf:programaSalvoEm", bk.programaSalvoEm); else localStorage.removeItem("cdf:programaSalvoEm"); extra = " Programa importado."; }catch(e){} }
+        if(erros.length){ msg(c, "Nenhuma execução importada: programa inválido (" + erros.slice(0, 3).join("; ") + ").", "err"); return; }
+      }
+      let atuais, baseAnterior, progAnterior, dataProgAnterior;
+      try{
+        atuais = lerLocais(); /* sem normalização: não reescrever linhas históricas */
+        baseAnterior = localStorage.getItem("cdf:execucoes");
+        progAnterior = localStorage.getItem("cdf:programa");
+        dataProgAnterior = localStorage.getItem("cdf:programaSalvoEm");
+      }catch(e){ msg(c, "Não foi possível ler a base local. Nenhum dado importado: " + e.message, "err"); return; }
+      const porId = Object.create(null);
+      atuais.forEach(function(x){ if(x && x.id) porId[x.id] = x; });
+      const substituir = [], importar = [];
+      let mant = 0, iguais = 0;
+      preparados.forEach(function(ex){
+        const loc = porId[ex.id];
+        if(loc && loc.gravadoEm && (!ex.gravadoEm || String(ex.gravadoEm) < String(loc.gravadoEm))){ mant++; return; }
+        if(loc && JSON.stringify(loc) === JSON.stringify(ex)){ iguais++; return; }
+        if(loc) substituir.push(ex.id);
+        importar.push(ex);
+      });
+      if(substituir.length){
+        const detalhe = substituir.slice(0, 12).join("\n") + (substituir.length > 12 ? "\n..." : "");
+        if(!window.confirm("ATENÇÃO: " + substituir.length + " execução(ões) já existem no aparelho e serão SUBSTITUÍDAS:\n" + detalhe + "\n\nConfirma a substituição?")){
+          msg(c, "Importação cancelada. Nenhum dado modificado.", "note"); return;
         }
       }
-      if(mant) extra = " " + mant + (mant === 1 ? " execução mantida" : " execuções mantidas") + ", porque o aparelho tinha versão gravada depois." + extra;
-      msg(c, n + " execuções importadas." + extra + " Recarregando…", "ok");
+      const alterados = Object.create(null);
+      importar.forEach(function(ex){ alterados[ex.id] = true; });
+      const novaBase = atuais.filter(function(ex){ return !alterados[ex.id]; }).concat(importar);
+      novaBase.sort(function(a,b){ return String(a.data).localeCompare(String(b.data)); });
+      const programaMaisNovo = cb.checked && progAnterior && dataProgAnterior &&
+        (!bk.programaSalvoEm || String(bk.programaSalvoEm) < String(dataProgAnterior));
+      const importarPrograma = cb.checked && !programaMaisNovo;
+      let programaAlterado = false;
+      try{
+        if(localStorage.getItem("cdf:execucoes") !== baseAnterior)
+          throw new Error("O histórico mudou em outra aba. Revise o backup e tente novamente.");
+        if(importarPrograma){
+          const programaJSON = JSON.stringify(bk.programa);
+          localStorage.setItem("cdf:programa", programaJSON);
+          programaAlterado = true;
+          if(bk.programaSalvoEm) localStorage.setItem("cdf:programaSalvoEm", String(bk.programaSalvoEm));
+          else localStorage.removeItem("cdf:programaSalvoEm");
+          if(localStorage.getItem("cdf:programa") !== programaJSON ||
+            localStorage.getItem("cdf:programaSalvoEm") !== (bk.programaSalvoEm ? String(bk.programaSalvoEm) : null))
+            throw new Error("O navegador não confirmou a gravação do programa.");
+        }
+        if(importar.length) gravarExecucoesLocalVerificado(novaBase);
+      }catch(e){
+        let restaurou = true;
+        if(programaAlterado){
+          try{
+            if(progAnterior == null) localStorage.removeItem("cdf:programa");
+            else localStorage.setItem("cdf:programa", progAnterior);
+            if(dataProgAnterior == null) localStorage.removeItem("cdf:programaSalvoEm");
+            else localStorage.setItem("cdf:programaSalvoEm", dataProgAnterior);
+            restaurou = localStorage.getItem("cdf:programa") === progAnterior &&
+              localStorage.getItem("cdf:programaSalvoEm") === dataProgAnterior;
+          }catch(erro){ restaurou = false; }
+        }
+        msg(c, "Falha ao importar. Nenhuma execução foi gravada. " + e.message +
+          (restaurou ? "" : " ATENÇÃO: não foi possível confirmar a restauração do programa; confira os ajustes antes de continuar."), "err");
+        return;
+      }
+      const n = importar.length;
+      let extra = mant ? " " + mant + (mant === 1 ? " execução local mais recente mantida." : " execuções locais mais recentes mantidas.") : "";
+      if(iguais) extra += " " + iguais + (iguais === 1 ? " execução idêntica ignorada." : " execuções idênticas ignoradas.");
+      if(cb.checked) extra += programaMaisNovo ? " Programa mantido: o do aparelho foi salvo depois." : " Programa importado.";
+      msg(c, n + (n === 1 ? " execução importada." : " execuções importadas.") + extra +
+        (n || importarPrograma ? " Recarregando…" : " Nenhuma alteração realizada."), "ok");
+      if(!n && !importarPrograma) return;
       setTimeout(function(){ location.reload(); }, 900);
+      });
+      }catch(e){
+        msg(c, "Falha ao coordenar a importação entre abas: " + e.message + ". Confira o histórico antes de tentar novamente.", "err");
+      }
     }));
     bi.appendChild(voltarBtn());
     c.appendChild(bi);
